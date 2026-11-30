@@ -36,6 +36,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/prometheus/pkg/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -955,6 +956,31 @@ func TestWALSegmentSizeOptions(t *testing.T) {
 			testFunc(dbDir, int(opts.WALSegmentSize))
 		})
 	}
+}
+
+// TestCleanTombstonesObservesDuration checks that the tombstone cleanup timer
+// measures the whole call rather than the time until the deferred call.
+func TestCleanTombstonesObservesDuration(t *testing.T) {
+	db := openTestDB(t, nil, nil)
+	defer func() {
+		testutil.Ok(t, db.Close())
+	}()
+
+	const hold = 100 * time.Millisecond
+	// CleanTombstones starts its timer before taking db.mtx, so holding the
+	// lock makes the call last at least that long.
+	db.mtx.Lock()
+	done := make(chan error)
+	go func() { done <- db.CleanTombstones() }()
+	time.Sleep(hold)
+	db.mtx.Unlock()
+	testutil.Ok(t, <-done)
+
+	var m dto.Metric
+	testutil.Ok(t, db.metrics.tombCleanTimer.Write(&m))
+	testutil.Equals(t, uint64(1), m.GetHistogram().GetSampleCount())
+	testutil.Assert(t, m.GetHistogram().GetSampleSum() >= (hold / 2).Seconds(),
+		"expected observed duration of at least %v, got %vs", hold/2, m.GetHistogram().GetSampleSum())
 }
 
 func TestTombstoneClean(t *testing.T) {
