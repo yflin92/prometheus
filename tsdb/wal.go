@@ -596,8 +596,13 @@ func (w *SegmentWAL) cut() error {
 	}
 
 	go func() {
-		w.actorc <- func() error {
+		// Give up if the WAL is closed first: the actor loop has exited and
+		// nothing would ever receive the operation.
+		select {
+		case w.actorc <- func() error {
 			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
+		}:
+		case <-w.stopc:
 		}
 	}()
 
