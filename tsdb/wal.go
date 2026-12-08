@@ -567,7 +567,7 @@ func (w *SegmentWAL) cut() error {
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
 		go func() {
-			w.actorc <- func() error {
+			w.enqueue(func() error {
 				off, err := hf.Seek(0, io.SeekCurrent)
 				if err != nil {
 					return errors.Wrapf(err, "finish old segment %s", hf.Name())
@@ -582,7 +582,7 @@ func (w *SegmentWAL) cut() error {
 					return errors.Wrapf(err, "finish old segment %s", hf.Name())
 				}
 				return nil
-			}
+			})
 		}()
 	}
 
@@ -595,11 +595,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
-	go func() {
-		w.actorc <- func() error {
-			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
-		}
-	}()
+	go w.enqueue(func() error {
+		return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
+	})
 
 	w.files = append(w.files, newSegmentFile(f))
 
@@ -698,6 +696,15 @@ func (w *SegmentWAL) run(interval time.Duration) {
 				level.Error(w.logger).Log("msg", "sync failed", "err", err)
 			}
 		}
+	}
+}
+
+// enqueue hands f to the run loop. It gives up once the WAL is closed so
+// that callers blocked on a full queue do not leak.
+func (w *SegmentWAL) enqueue(f func() error) {
+	select {
+	case w.actorc <- f:
+	case <-w.stopc:
 	}
 }
 
