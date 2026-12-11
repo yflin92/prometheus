@@ -116,7 +116,12 @@ func TestHeadReadWriter_WriteChunk_Chunk_IterateChunks(t *testing.T) {
 	testutil.Equals(t, expectedBytes, actualBytes[HeadChunkFileHeaderSize:fileEnd])
 
 	// Test for the next chunk header to be all 0s. That marks the end of the file.
-	for _, b := range actualBytes[fileEnd : fileEnd+MaxHeadChunkMetaSize] {
+	// The file may end right after the last chunk, so only check the bytes that exist.
+	nextHeaderEnd := fileEnd + MaxHeadChunkMetaSize
+	if nextHeaderEnd > len(actualBytes) {
+		nextHeaderEnd = len(actualBytes)
+	}
+	for _, b := range actualBytes[fileEnd:nextHeaderEnd] {
 		testutil.Equals(t, byte(0), b)
 	}
 
