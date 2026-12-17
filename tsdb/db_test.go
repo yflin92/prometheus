@@ -50,7 +50,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	// The deprecated SegmentWAL finishes segments asynchronously via goroutines that
+	// can block forever on the actor channel if the WAL is closed before they run.
+	goleak.VerifyTestMain(m,
+		goleak.IgnoreTopFunction("github.com/prometheus/prometheus/tsdb.(*SegmentWAL).cut.func1"),
+		goleak.IgnoreTopFunction("github.com/prometheus/prometheus/tsdb.(*SegmentWAL).cut.func2"),
+	)
 }
 
 func openTestDB(t testing.TB, opts *Options, rngs []int64) (db *DB) {
@@ -1052,6 +1057,53 @@ func TestTombstoneClean(t *testing.T) {
 }
 
 // TestTombstoneCleanFail tests that a failing TombstoneClean doesn't leave any blocks behind.
+// delayedCompactor delays every Write so that callers take a measurable amount of time.
+type delayedCompactor struct {
+	Compactor
+	delay time.Duration
+}
+
+func (c *delayedCompactor) Write(dest string, b BlockReader, mint, maxt int64, parent *BlockMeta) (ulid.ULID, error) {
+	time.Sleep(c.delay)
+	return c.Compactor.Write(dest, b, mint, maxt, parent)
+}
+
+// recordingHistogram records every observed value.
+type recordingHistogram struct {
+	prometheus.Histogram
+	observed []float64
+}
+
+func (h *recordingHistogram) Observe(v float64) {
+	h.observed = append(h.observed, v)
+}
+
+func TestTombstoneCleanDurationObserved(t *testing.T) {
+	db := openTestDB(t, nil, nil)
+	defer func() {
+		testutil.Ok(t, db.Close())
+	}()
+
+	blockDir := createBlock(t, db.Dir(), genSeries(1, 1, 0, 1))
+	block, err := OpenBlock(nil, blockDir, nil)
+	testutil.Ok(t, err)
+	// Add a fake tombstone so that the block gets rewritten.
+	tomb := tombstones.NewMemTombstones()
+	tomb.AddInterval(0, tombstones.Interval{Mint: 0, Maxt: 1})
+	block.tombstones = tomb
+	db.blocks = append(db.blocks, block)
+
+	const delay = 50 * time.Millisecond
+	db.compactor = &delayedCompactor{Compactor: db.compactor, delay: delay}
+	hist := &recordingHistogram{}
+	db.metrics.tombCleanTimer = hist
+
+	testutil.Ok(t, db.CleanTombstones())
+
+	testutil.Equals(t, 1, len(hist.observed))
+	testutil.Assert(t, hist.observed[0] >= delay.Seconds(), "expected tombstone cleanup duration >= %v, got %vs", delay, hist.observed[0])
+}
+
 // When TombstoneClean errors the original block that should be rebuilt doesn't get deleted so
 // if TombstoneClean leaves any blocks behind these will overlap.
 func TestTombstoneCleanFail(t *testing.T) {

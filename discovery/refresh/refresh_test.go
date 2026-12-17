@@ -81,3 +81,27 @@ func TestRefresh(t *testing.T) {
 	case <-tick.C:
 	}
 }
+
+type recordingObserver struct {
+	observed []float64
+}
+
+func (o *recordingObserver) Observe(v float64) {
+	o.observed = append(o.observed, v)
+}
+
+func TestRefreshDurationObserved(t *testing.T) {
+	const delay = 50 * time.Millisecond
+	d := NewDiscovery(nil, "test", time.Hour, func(ctx context.Context) ([]*targetgroup.Group, error) {
+		time.Sleep(delay)
+		return nil, nil
+	})
+	obs := &recordingObserver{}
+	d.duration = obs
+
+	_, err := d.refresh(context.Background())
+	testutil.Ok(t, err)
+
+	testutil.Equals(t, 1, len(obs.observed))
+	testutil.Assert(t, obs.observed[0] >= delay.Seconds(), "expected refresh duration >= %v, got %vs", delay, obs.observed[0])
+}
