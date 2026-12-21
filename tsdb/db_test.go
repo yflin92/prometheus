@@ -36,6 +36,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/prometheus/pkg/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -1131,6 +1132,44 @@ func (c *mockCompactorFailing) Write(dest string, b BlockReader, mint, maxt int6
 
 func (*mockCompactorFailing) Compact(string, []string, []*Block) (ulid.ULID, error) {
 	return ulid.ULID{}, nil
+}
+
+func TestCleanTombstonesObservesDuration(t *testing.T) {
+	db := openTestDB(t, nil, nil)
+	defer func() {
+		testutil.Ok(t, db.Close())
+	}()
+
+	blockDir := createBlock(t, db.Dir(), genSeries(1, 1, 0, 1))
+	block, err := OpenBlock(nil, blockDir, nil)
+	testutil.Ok(t, err)
+	// Add a fake tombstone so that CleanTombstones rewrites the block.
+	tomb := tombstones.NewMemTombstones()
+	tomb.AddInterval(0, tombstones.Interval{Mint: 0, Maxt: 1})
+	block.tombstones = tomb
+	db.blocks = append(db.blocks, block)
+
+	const delay = 50 * time.Millisecond
+	db.compactor = &slowCompactor{Compactor: db.compactor, delay: delay}
+
+	testutil.Ok(t, db.CleanTombstones())
+
+	m := &dto.Metric{}
+	testutil.Ok(t, db.metrics.tombCleanTimer.Write(m))
+	testutil.Equals(t, uint64(1), m.GetHistogram().GetSampleCount())
+	testutil.Assert(t, m.GetHistogram().GetSampleSum() >= delay.Seconds(),
+		"tombstone cleanup duration %vs should include the %v spent rewriting the block", m.GetHistogram().GetSampleSum(), delay)
+}
+
+// slowCompactor delays every Write by delay before delegating to the wrapped Compactor.
+type slowCompactor struct {
+	Compactor
+	delay time.Duration
+}
+
+func (c *slowCompactor) Write(dest string, b BlockReader, mint, maxt int64, parent *BlockMeta) (ulid.ULID, error) {
+	time.Sleep(c.delay)
+	return c.Compactor.Write(dest, b, mint, maxt, parent)
 }
 
 func TestTimeRetention(t *testing.T) {

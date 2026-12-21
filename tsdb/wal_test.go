@@ -16,6 +16,7 @@
 package tsdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"io/ioutil"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -74,6 +76,59 @@ func TestSegmentWAL_cut(t *testing.T) {
 		testutil.Equals(t, WALEntrySeries, et)
 		testutil.Equals(t, byte(walSeriesSimple), flag)
 		testutil.Equals(t, []byte("Hello World!!"), b)
+	}
+}
+
+// TestSegmentWAL_CutAfterRunStopped checks that the goroutines cut() starts via
+// runAsync exit when the run loop has already stopped, as happens when Close()
+// races with a segment cut, instead of blocking forever on actorc.
+func TestSegmentWAL_CutAfterRunStopped(t *testing.T) {
+	tmpdir, err := ioutil.TempDir("", "test_wal_cut_after_run_stopped")
+	testutil.Ok(t, err)
+	defer func() {
+		testutil.Ok(t, os.RemoveAll(tmpdir))
+	}()
+
+	w, err := OpenSegmentWAL(tmpdir, nil, 0, nil)
+	testutil.Ok(t, err)
+
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+
+	// Create a first segment so the next cut also finishes the old one.
+	testutil.Ok(t, w.cut())
+
+	// Stop the run loop the same way Close() does, so nothing drains actorc.
+	close(w.stopc)
+	<-w.donec
+
+	// Cut twice so more actions are sent than actorc can buffer.
+	testutil.Ok(t, w.cut())
+	testutil.Ok(t, w.cut())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for segmentWALRunAsyncGoroutineRunning() {
+		if time.Now().After(deadline) {
+			t.Fatal("goroutine started by SegmentWAL.runAsync is still blocked after the run loop stopped")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The dropped actions would have closed these.
+	for _, f := range w.files {
+		testutil.Ok(t, f.Close())
+	}
+	testutil.Ok(t, w.dirFile.Close())
+}
+
+func segmentWALRunAsyncGoroutineRunning() bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Contains(buf[:n], []byte("(*SegmentWAL).runAsync.func"))
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }
 
