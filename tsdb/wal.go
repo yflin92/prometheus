@@ -567,7 +567,9 @@ func (w *SegmentWAL) cut() error {
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
 		go func() {
-			w.actorc <- func() error {
+			// Give up once the WAL is closing, since run() no longer drains actorc.
+			select {
+			case w.actorc <- func() error {
 				off, err := hf.Seek(0, io.SeekCurrent)
 				if err != nil {
 					return errors.Wrapf(err, "finish old segment %s", hf.Name())
@@ -582,6 +584,8 @@ func (w *SegmentWAL) cut() error {
 					return errors.Wrapf(err, "finish old segment %s", hf.Name())
 				}
 				return nil
+			}:
+			case <-w.stopc:
 			}
 		}()
 	}
