@@ -79,9 +79,9 @@ func TestSegmentWAL_cut(t *testing.T) {
 	}
 }
 
-// TestSegmentWAL_CutAfterRunStopped checks that the goroutines started by cut()
-// exit when the run loop has already stopped, as happens when Close() races
-// with a segment cut, instead of blocking forever on actorc.
+// TestSegmentWAL_CutAfterRunStopped checks that the goroutines cut() starts via
+// runAsync exit when the run loop has already stopped, as happens when Close()
+// races with a segment cut, instead of blocking forever on actorc.
 func TestSegmentWAL_CutAfterRunStopped(t *testing.T) {
 	tmpdir, err := ioutil.TempDir("", "test_wal_cut_after_run_stopped")
 	testutil.Ok(t, err)
@@ -107,9 +107,9 @@ func TestSegmentWAL_CutAfterRunStopped(t *testing.T) {
 	testutil.Ok(t, w.cut())
 
 	deadline := time.Now().Add(5 * time.Second)
-	for segmentWALCutGoroutineRunning() {
+	for segmentWALRunAsyncGoroutineRunning() {
 		if time.Now().After(deadline) {
-			t.Fatal("goroutine started by SegmentWAL.cut is still blocked after the run loop stopped")
+			t.Fatal("goroutine started by SegmentWAL.runAsync is still blocked after the run loop stopped")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -121,12 +121,12 @@ func TestSegmentWAL_CutAfterRunStopped(t *testing.T) {
 	testutil.Ok(t, w.dirFile.Close())
 }
 
-func segmentWALCutGoroutineRunning() bool {
+func segmentWALRunAsyncGoroutineRunning() bool {
 	buf := make([]byte, 1<<16)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return bytes.Contains(buf[:n], []byte("(*SegmentWAL).cut.func"))
+			return bytes.Contains(buf[:n], []byte("(*SegmentWAL).runAsync.func"))
 		}
 		buf = make([]byte, 2*len(buf))
 	}

@@ -566,28 +566,9 @@ func (w *SegmentWAL) cut() error {
 		}
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
-		go func() {
-			// Give up once the WAL is closing, since run() no longer drains actorc.
-			select {
-			case w.actorc <- func() error {
-				off, err := hf.Seek(0, io.SeekCurrent)
-				if err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Truncate(off); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Sync(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Close(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				return nil
-			}:
-			case <-w.stopc:
-			}
-		}()
+		w.runAsync(func() error {
+			return finishSegment(hf)
+		})
 	}
 
 	p, _, err := nextSequenceFile(w.dirFile.Name())
@@ -599,15 +580,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
-	go func() {
-		// Give up once the WAL is closing, since run() no longer drains actorc.
-		select {
-		case w.actorc <- func() error {
-			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
-		}:
-		case <-w.stopc:
-		}
-	}()
+	w.runAsync(func() error {
+		return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
+	})
 
 	w.files = append(w.files, newSegmentFile(f))
 
@@ -615,6 +590,35 @@ func (w *SegmentWAL) cut() error {
 	w.cur = bufio.NewWriterSize(f, 8*1024*1024)
 	w.curN = 8
 
+	return nil
+}
+
+// runAsync hands f to the run loop without blocking the caller. f is dropped
+// if the WAL is closing, since run() no longer drains actorc then.
+func (w *SegmentWAL) runAsync(f func() error) {
+	go func() {
+		select {
+		case w.actorc <- f:
+		case <-w.stopc:
+		}
+	}()
+}
+
+// finishSegment truncates hf to its current offset, syncs it and closes it.
+func finishSegment(hf *segmentFile) error {
+	off, err := hf.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return errors.Wrapf(err, "finish old segment %s", hf.Name())
+	}
+	if err := hf.Truncate(off); err != nil {
+		return errors.Wrapf(err, "finish old segment %s", hf.Name())
+	}
+	if err := hf.Sync(); err != nil {
+		return errors.Wrapf(err, "finish old segment %s", hf.Name())
+	}
+	if err := hf.Close(); err != nil {
+		return errors.Wrapf(err, "finish old segment %s", hf.Name())
+	}
 	return nil
 }
 
