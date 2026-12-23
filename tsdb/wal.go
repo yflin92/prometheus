@@ -717,9 +717,28 @@ func (w *SegmentWAL) Close() error {
 
 	close(w.stopc)
 	<-w.donec
+	w.runPendingOps()
 
-	// run() may have exited before cut()'s goroutines enqueued their
-	// operations. Run those here so the senders don't block forever.
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+
+	if err := w.sync(); err != nil {
+		return err
+	}
+	// On opening, a WAL must be fully consumed once. Afterwards
+	// only the current segment will still be open.
+	if hf := w.head(); hf != nil {
+		if err := hf.Close(); err != nil {
+			return errors.Wrapf(err, "closing WAL head %s", hf.Name())
+		}
+	}
+
+	return errors.Wrapf(w.dirFile.Close(), "closing WAL dir %s", w.dirFile.Name())
+}
+
+// runPendingOps runs operations that cut() enqueued after run() exited, so
+// their senders don't block forever. It must be called after run() returned.
+func (w *SegmentWAL) runPendingOps() {
 	runOp := func(f func() error) {
 		if err := f(); err != nil {
 			level.Error(w.logger).Log("msg", "operation failed", "err", err)
@@ -744,22 +763,6 @@ func (w *SegmentWAL) Close() error {
 		runOp(f)
 	default:
 	}
-
-	w.mtx.Lock()
-	defer w.mtx.Unlock()
-
-	if err := w.sync(); err != nil {
-		return err
-	}
-	// On opening, a WAL must be fully consumed once. Afterwards
-	// only the current segment will still be open.
-	if hf := w.head(); hf != nil {
-		if err := hf.Close(); err != nil {
-			return errors.Wrapf(err, "closing WAL head %s", hf.Name())
-		}
-	}
-
-	return errors.Wrapf(w.dirFile.Close(), "closing WAL dir %s", w.dirFile.Name())
 }
 
 func (w *SegmentWAL) write(t WALEntryType, flag uint8, buf []byte) error {
