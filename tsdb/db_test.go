@@ -36,6 +36,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/prometheus/pkg/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -1002,7 +1003,15 @@ func TestTombstoneClean(t *testing.T) {
 		}
 
 		// All of the setup for THIS line.
+		start := time.Now()
 		testutil.Ok(t, db.CleanTombstones())
+		elapsed := time.Since(start)
+
+		// The recorded duration must cover the cleanup, not just its setup.
+		m := &dto.Metric{}
+		testutil.Ok(t, db.metrics.tombCleanTimer.Write(m))
+		testutil.Equals(t, uint64(1), m.GetHistogram().GetSampleCount())
+		testutil.Assert(t, m.GetHistogram().GetSampleSum() >= elapsed.Seconds()/2, "cleanup duration %vs, want about %v", m.GetHistogram().GetSampleSum(), elapsed)
 
 		// Compare the result.
 		q, err := db.Querier(context.TODO(), 0, numSamples)

@@ -164,6 +164,7 @@ type SegmentWAL struct {
 	stopc   chan struct{}
 	donec   chan struct{}
 	actorc  chan func() error // sequentialized background operations
+	actorWG sync.WaitGroup    // goroutines still sending to actorc
 	buffers sync.Pool
 }
 
@@ -566,7 +567,9 @@ func (w *SegmentWAL) cut() error {
 		}
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
+		w.actorWG.Add(1)
 		go func() {
+			defer w.actorWG.Done()
 			w.actorc <- func() error {
 				off, err := hf.Seek(0, io.SeekCurrent)
 				if err != nil {
@@ -595,7 +598,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
+	w.actorWG.Add(1)
 	go func() {
+		defer w.actorWG.Done()
 		w.actorc <- func() error {
 			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
 		}
@@ -712,6 +717,7 @@ func (w *SegmentWAL) Close() error {
 
 	close(w.stopc)
 	<-w.donec
+	w.runPendingOps()
 
 	w.mtx.Lock()
 	defer w.mtx.Unlock()
@@ -728,6 +734,35 @@ func (w *SegmentWAL) Close() error {
 	}
 
 	return errors.Wrapf(w.dirFile.Close(), "closing WAL dir %s", w.dirFile.Name())
+}
+
+// runPendingOps runs operations that cut() enqueued after run() exited, so
+// their senders don't block forever. It must be called after run() returned.
+func (w *SegmentWAL) runPendingOps() {
+	runOp := func(f func() error) {
+		if err := f(); err != nil {
+			level.Error(w.logger).Log("msg", "operation failed", "err", err)
+		}
+	}
+	sent := make(chan struct{})
+	go func() {
+		w.actorWG.Wait()
+		close(sent)
+	}()
+	for done := false; !done; {
+		select {
+		case f := <-w.actorc:
+			runOp(f)
+		case <-sent:
+			done = true
+		}
+	}
+	// actorc is buffered, so one operation may still be queued.
+	select {
+	case f := <-w.actorc:
+		runOp(f)
+	default:
+	}
 }
 
 func (w *SegmentWAL) write(t WALEntryType, flag uint8, buf []byte) error {
