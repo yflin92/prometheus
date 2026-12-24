@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/discovery/targetgroup"
@@ -80,4 +82,24 @@ func TestRefresh(t *testing.T) {
 		t.Fatal("Unexpected target group")
 	case <-tick.C:
 	}
+}
+
+func TestRefreshDuration(t *testing.T) {
+	const delay = 20 * time.Millisecond
+	refresh := func(ctx context.Context) ([]*targetgroup.Group, error) {
+		time.Sleep(delay)
+		return nil, nil
+	}
+	d := NewDiscovery(nil, "test", time.Minute, refresh)
+	summary := prometheus.NewSummary(prometheus.SummaryOpts{Name: "test_refresh_duration_seconds"})
+	d.duration = summary
+
+	_, err := d.refresh(context.Background())
+	testutil.Ok(t, err)
+
+	m := &dto.Metric{}
+	testutil.Ok(t, summary.Write(m))
+	testutil.Equals(t, uint64(1), m.GetSummary().GetSampleCount())
+	got := m.GetSummary().GetSampleSum()
+	testutil.Assert(t, got >= delay.Seconds(), "expected observed duration >= %v, got %vs", delay, got)
 }
