@@ -567,26 +567,22 @@ func (w *SegmentWAL) cut() error {
 		}
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
-		w.actorWG.Add(1)
-		go func() {
-			defer w.actorWG.Done()
-			w.actorc <- func() error {
-				off, err := hf.Seek(0, io.SeekCurrent)
-				if err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Truncate(off); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Sync(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Close(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				return nil
+		w.enqueue(func() error {
+			off, err := hf.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
 			}
-		}()
+			if err := hf.Truncate(off); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			if err := hf.Sync(); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			if err := hf.Close(); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			return nil
+		})
 	}
 
 	p, _, err := nextSequenceFile(w.dirFile.Name())
@@ -598,13 +594,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
-	w.actorWG.Add(1)
-	go func() {
-		defer w.actorWG.Done()
-		w.actorc <- func() error {
-			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
-		}
-	}()
+	w.enqueue(func() error {
+		return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
+	})
 
 	w.files = append(w.files, newSegmentFile(f))
 
@@ -707,7 +699,25 @@ func (w *SegmentWAL) run(interval time.Duration) {
 	}
 }
 
-// Close syncs all data and closes the underlying resources.
+// enqueue hands f to the run loop without blocking the caller. Once the WAL
+// is closing, f runs inline instead so that no sender can start after
+// drainActor began waiting for them. The caller must hold w.mtx.
+func (w *SegmentWAL) enqueue(f func() error) {
+	select {
+	case <-w.stopc:
+		if err := f(); err != nil {
+			level.Error(w.logger).Log("msg", "operation failed", "err", err)
+		}
+		return
+	default:
+	}
+	w.actorWG.Add(1)
+	go func() {
+		defer w.actorWG.Done()
+		w.actorc <- f
+	}()
+}
+
 // drainActor runs the operations that cut is still enqueueing so that their
 // goroutines do not block forever once run has stopped.
 func (w *SegmentWAL) drainActor() {
@@ -736,15 +746,19 @@ func (w *SegmentWAL) drainActor() {
 	}
 }
 
+// Close syncs all data and closes the underlying resources.
 func (w *SegmentWAL) Close() error {
 	// Make sure you can call Close() multiple times.
+	// stopc is closed under w.mtx so that it is ordered with enqueue.
+	w.mtx.Lock()
 	select {
 	case <-w.stopc:
+		w.mtx.Unlock()
 		return nil // Already closed.
 	default:
 	}
-
 	close(w.stopc)
+	w.mtx.Unlock()
 	<-w.donec
 
 	w.mtx.Lock()
