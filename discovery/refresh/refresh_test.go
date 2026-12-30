@@ -90,7 +90,10 @@ func TestRefreshObservesDuration(t *testing.T) {
 		time.Sleep(delay)
 		return nil, nil
 	}
-	d := NewDiscovery(nil, "test_refresh_duration", time.Hour, refresh)
+	// The duration summary is package-global, so start from an empty series.
+	const mech = "test_refresh_duration"
+	duration.DeleteLabelValues(mech)
+	d := NewDiscovery(nil, mech, time.Hour, refresh)
 
 	_, err := d.refresh(context.Background())
 	testutil.Ok(t, err)
