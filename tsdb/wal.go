@@ -164,6 +164,7 @@ type SegmentWAL struct {
 	stopc   chan struct{}
 	donec   chan struct{}
 	actorc  chan func() error // sequentialized background operations
+	actorWG sync.WaitGroup    // goroutines still enqueueing onto actorc
 	buffers sync.Pool
 }
 
@@ -566,24 +567,22 @@ func (w *SegmentWAL) cut() error {
 		}
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
-		go func() {
-			w.actorc <- func() error {
-				off, err := hf.Seek(0, io.SeekCurrent)
-				if err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Truncate(off); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Sync(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				if err := hf.Close(); err != nil {
-					return errors.Wrapf(err, "finish old segment %s", hf.Name())
-				}
-				return nil
+		w.enqueue(func() error {
+			off, err := hf.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
 			}
-		}()
+			if err := hf.Truncate(off); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			if err := hf.Sync(); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			if err := hf.Close(); err != nil {
+				return errors.Wrapf(err, "finish old segment %s", hf.Name())
+			}
+			return nil
+		})
 	}
 
 	p, _, err := nextSequenceFile(w.dirFile.Name())
@@ -595,11 +594,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
-	go func() {
-		w.actorc <- func() error {
-			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
-		}
-	}()
+	w.enqueue(func() error {
+		return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
+	})
 
 	w.files = append(w.files, newSegmentFile(f))
 
@@ -680,19 +677,16 @@ func (w *SegmentWAL) run(interval time.Duration) {
 		// background syncs.
 		select {
 		case f := <-w.actorc:
-			if err := f(); err != nil {
-				level.Error(w.logger).Log("msg", "operation failed", "err", err)
-			}
+			w.runOp(f)
 			continue
 		default:
 		}
 		select {
 		case <-w.stopc:
+			w.drainActor()
 			return
 		case f := <-w.actorc:
-			if err := f(); err != nil {
-				level.Error(w.logger).Log("msg", "operation failed", "err", err)
-			}
+			w.runOp(f)
 		case <-tick:
 			if err := w.Sync(); err != nil {
 				level.Error(w.logger).Log("msg", "sync failed", "err", err)
@@ -701,16 +695,72 @@ func (w *SegmentWAL) run(interval time.Duration) {
 	}
 }
 
+// enqueue hands f to the run loop without blocking the caller. Once the WAL
+// is closing, f runs inline instead so that no sender can start after
+// drainActor began waiting for them. The caller must hold w.mtx.
+func (w *SegmentWAL) enqueue(f func() error) {
+	select {
+	case <-w.stopc:
+		w.runOp(f)
+		return
+	default:
+	}
+	w.actorWG.Add(1)
+	go func() {
+		defer w.actorWG.Done()
+		w.actorc <- f
+	}()
+}
+
+// drainActor runs the operations that cut is still enqueueing so that their
+// goroutines do not block forever once run has stopped.
+func (w *SegmentWAL) drainActor() {
+	sendersDone := make(chan struct{})
+	go func() {
+		w.actorWG.Wait()
+		close(sendersDone)
+	}()
+	for {
+		select {
+		case f := <-w.actorc:
+			w.runOp(f)
+		case <-sendersDone:
+			// No more sends can happen, but one operation may still be buffered.
+			w.runBuffered()
+			return
+		}
+	}
+}
+
+// runBuffered runs the operation left in actorc's buffer, if any.
+func (w *SegmentWAL) runBuffered() {
+	select {
+	case f := <-w.actorc:
+		w.runOp(f)
+	default:
+	}
+}
+
+// runOp runs a background operation and logs its error, if any.
+func (w *SegmentWAL) runOp(f func() error) {
+	if err := f(); err != nil {
+		level.Error(w.logger).Log("msg", "operation failed", "err", err)
+	}
+}
+
 // Close syncs all data and closes the underlying resources.
 func (w *SegmentWAL) Close() error {
 	// Make sure you can call Close() multiple times.
+	// stopc is closed under w.mtx so that it is ordered with enqueue.
+	w.mtx.Lock()
 	select {
 	case <-w.stopc:
+		w.mtx.Unlock()
 		return nil // Already closed.
 	default:
 	}
-
 	close(w.stopc)
+	w.mtx.Unlock()
 	<-w.donec
 
 	w.mtx.Lock()
