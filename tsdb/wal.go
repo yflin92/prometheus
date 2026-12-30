@@ -164,6 +164,7 @@ type SegmentWAL struct {
 	stopc   chan struct{}
 	donec   chan struct{}
 	actorc  chan func() error // sequentialized background operations
+	actorWG sync.WaitGroup    // goroutines still enqueueing onto actorc
 	buffers sync.Pool
 }
 
@@ -566,7 +567,9 @@ func (w *SegmentWAL) cut() error {
 		}
 		// Finish last segment asynchronously to not block the WAL moving along
 		// in the new segment.
+		w.actorWG.Add(1)
 		go func() {
+			defer w.actorWG.Done()
 			w.actorc <- func() error {
 				off, err := hf.Seek(0, io.SeekCurrent)
 				if err != nil {
@@ -595,7 +598,9 @@ func (w *SegmentWAL) cut() error {
 		return err
 	}
 
+	w.actorWG.Add(1)
 	go func() {
+		defer w.actorWG.Done()
 		w.actorc <- func() error {
 			return errors.Wrap(w.dirFile.Sync(), "sync WAL directory")
 		}
@@ -688,6 +693,7 @@ func (w *SegmentWAL) run(interval time.Duration) {
 		}
 		select {
 		case <-w.stopc:
+			w.drainActor()
 			return
 		case f := <-w.actorc:
 			if err := f(); err != nil {
@@ -702,6 +708,34 @@ func (w *SegmentWAL) run(interval time.Duration) {
 }
 
 // Close syncs all data and closes the underlying resources.
+// drainActor runs the operations that cut is still enqueueing so that their
+// goroutines do not block forever once run has stopped.
+func (w *SegmentWAL) drainActor() {
+	sendersDone := make(chan struct{})
+	go func() {
+		w.actorWG.Wait()
+		close(sendersDone)
+	}()
+	for {
+		select {
+		case f := <-w.actorc:
+			if err := f(); err != nil {
+				level.Error(w.logger).Log("msg", "operation failed", "err", err)
+			}
+		case <-sendersDone:
+			// No more sends can happen, but one operation may still be buffered.
+			select {
+			case f := <-w.actorc:
+				if err := f(); err != nil {
+					level.Error(w.logger).Log("msg", "operation failed", "err", err)
+				}
+			default:
+			}
+			return
+		}
+	}
+}
+
 func (w *SegmentWAL) Close() error {
 	// Make sure you can call Close() multiple times.
 	select {
