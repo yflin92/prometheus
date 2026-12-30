@@ -677,9 +677,7 @@ func (w *SegmentWAL) run(interval time.Duration) {
 		// background syncs.
 		select {
 		case f := <-w.actorc:
-			if err := f(); err != nil {
-				level.Error(w.logger).Log("msg", "operation failed", "err", err)
-			}
+			w.runOp(f)
 			continue
 		default:
 		}
@@ -688,9 +686,7 @@ func (w *SegmentWAL) run(interval time.Duration) {
 			w.drainActor()
 			return
 		case f := <-w.actorc:
-			if err := f(); err != nil {
-				level.Error(w.logger).Log("msg", "operation failed", "err", err)
-			}
+			w.runOp(f)
 		case <-tick:
 			if err := w.Sync(); err != nil {
 				level.Error(w.logger).Log("msg", "sync failed", "err", err)
@@ -705,9 +701,7 @@ func (w *SegmentWAL) run(interval time.Duration) {
 func (w *SegmentWAL) enqueue(f func() error) {
 	select {
 	case <-w.stopc:
-		if err := f(); err != nil {
-			level.Error(w.logger).Log("msg", "operation failed", "err", err)
-		}
+		w.runOp(f)
 		return
 	default:
 	}
@@ -729,20 +723,28 @@ func (w *SegmentWAL) drainActor() {
 	for {
 		select {
 		case f := <-w.actorc:
-			if err := f(); err != nil {
-				level.Error(w.logger).Log("msg", "operation failed", "err", err)
-			}
+			w.runOp(f)
 		case <-sendersDone:
 			// No more sends can happen, but one operation may still be buffered.
-			select {
-			case f := <-w.actorc:
-				if err := f(); err != nil {
-					level.Error(w.logger).Log("msg", "operation failed", "err", err)
-				}
-			default:
-			}
+			w.runBuffered()
 			return
 		}
+	}
+}
+
+// runBuffered runs the operation left in actorc's buffer, if any.
+func (w *SegmentWAL) runBuffered() {
+	select {
+	case f := <-w.actorc:
+		w.runOp(f)
+	default:
+	}
+}
+
+// runOp runs a background operation and logs its error, if any.
+func (w *SegmentWAL) runOp(f func() error) {
+	if err := f(); err != nil {
+		level.Error(w.logger).Log("msg", "operation failed", "err", err)
 	}
 }
 
